@@ -1,4 +1,4 @@
-"""Merge runs from a FIT directory into the site’s freshly generated activities."""
+"""Merge FIT runs and explicitly listed GPX routes into the site activities."""
 
 import argparse
 import hashlib
@@ -7,6 +7,7 @@ import math
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 
 from garmin_fit_sdk import Decoder, Stream
@@ -176,6 +177,54 @@ def merge_fit(directory, existing):
     ), report
 
 
+def listed_gpx_run(directory, entry):
+    """Use the approved activity summary, never synthetic point timestamps."""
+    name = entry["file"]
+    if Path(name).name != name or Path(name).suffix.lower() != ".gpx":
+        raise ValueError("expected a GPX filename")
+    raw = (directory / name).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != entry["sha256"]:
+        raise ValueError(f"{name}: file does not match the approved GPX summary")
+    segments = ElementTree.fromstring(raw).findall("./{*}trk/{*}trkseg")
+    if len(segments) != 1:
+        raise ValueError(f"{name}: expected a single continuous track")
+    points = [
+        (float(p.attrib["lat"]), float(p.attrib["lon"]))
+        for p in segments[0].findall("{*}trkpt")
+    ]
+    if len(set(points)) < 2 or not all(
+        abs(lat) <= 90 and abs(lon) <= 180 for lat, lon in points
+    ):
+        raise ValueError(f"{name}: invalid route")
+
+    start = datetime.fromisoformat(entry["start"])
+    minutes = number(entry["approx_minutes"], "minutes", positive=True)
+    if start.utcoffset() is None or not isinstance(minutes, int):
+        raise ValueError(f"{name}: expected a UTC offset and whole minutes")
+    miles = number(entry["distance_miles"], "miles", positive=True)
+    distance = round(miles * METERS_PER_MILE, 6)
+    return {
+        "run_id": 2**52 + int(digest[:13], 16),
+        "record_id": f"GPX:{digest}",
+        "source": "gpx",
+        "type": "Run",
+        "subtype": "Run",
+        "name": f"{entry['name']} · ≈{minutes} min",
+        "distance": distance,
+        "moving_time": f"{minutes // 60}:{minutes % 60:02d}:00",
+        "average_speed": distance / (minutes * 60),
+        "start_date": start.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        "start_date_local": start.replace(tzinfo=None).isoformat(),
+        "date_precision": "minute",
+        "summary_polyline": encode_polyline(points),
+        "location_country": None,
+        "average_heartrate": None,
+        "elevation_gain": None,
+        "notes": "Strava summary with approximate moving time. GPX supplies geometry only.",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", type=Path, default=Path("FIT_OUT"))
@@ -186,9 +235,21 @@ def main():
         rows, report = merge_fit(
             args.input_dir, json.loads(args.activities.read_text(encoding="utf-8"))
         )
-        if report["files"]:
+        # Only publish explicitly paired routes. GPX_OUT also contains NRC exports.
+        catalog = args.activities.with_name("gpx-runs.json")
+        if catalog.is_file():
+            for entry in json.loads(catalog.read_text(encoding="utf-8")):
+                run = listed_gpx_run(args.input_dir.parent / "GPX_OUT", entry)
+                if not any(row["record_id"] == run["record_id"] for row in rows):
+                    rows.append(run)
+            rows = merge_activities(rows, [])
+        if report["files"] or catalog.is_file():
             summary = json.loads(args.manifest.read_text(encoding="utf-8"))
             summary["sources"]["fit"] = sum(row["source"] == "fit" for row in rows)
+            if catalog.is_file():
+                count = sum(row["source"] == "gpx" for row in rows)
+                summary["sources"]["gpx"] = count
+                print(f"Listed GPX runs: {count}")
             summary["record_count"] = len(rows)
             summary["distance_miles"] = round(
                 sum(row["distance"] for row in rows) / METERS_PER_MILE, 6
@@ -197,8 +258,8 @@ def main():
             summary["fit_import"] = report
             write_json(args.activities, rows)
             write_json(args.manifest, summary)
-    except (OSError, ValueError, TypeError, KeyError) as error:
-        print(f"FIT import failed: {error}", file=sys.stderr)
+    except (OSError, ValueError, TypeError, KeyError, ElementTree.ParseError) as error:
+        print(f"FIT/GPX import failed: {error}", file=sys.stderr)
         return 1
     print(
         f"FIT files: {report['files']}; new runs: {report['added']}; "
